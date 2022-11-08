@@ -8,30 +8,36 @@ import subprocess
 import ftplib as FTP
 import zipfile
 from collections import defaultdict
+import pathlib
 
 BASE_ADDRESS = 'www.3gpp.org'
 BASE_PATH = '/Specs/archive'
+
+# path of this script
+SCRIPT_PATH = pathlib.Path(__file__).parent.resolve() 
 
 def delete_file(filename):
     if os.path.exists(filename):
         os.remove(filename)
 
-def convert_to_pdf(doc_filename):
-    subprocess.call(['soffice', '--headless', '--convert-to', 'pdf:writer_pdf_Export', doc_filename])
+def convert_to_pdf(doc_filename, path):
+    doc_with_path = (path / doc_filename).resolve()
+    subprocess.call(['soffice', '--headless', '--convert-to', 'pdf:writer_pdf_Export', doc_with_path, '--outdir', path])
 
     print(f"{doc_filename} converted to pdf")
 
     if purge:
-        delete_file(doc_filename)
+        delete_file(doc_with_path)
 
-def unzip_spec(zip_filename):
-    with zipfile.ZipFile(zip_filename, 'r') as zip_ref:
+def unzip_spec(zip_filename, path):
+    zip_with_path = (path / zip_filename).resolve()
+    with zipfile.ZipFile(zip_with_path, 'r') as zip_ref:
         for file in zip_ref.namelist():
             if ".doc" in file:
-                zip_ref.extract(file)
+                zip_ref.extract(file, path)
                 
     if purge:
-        delete_file(zip_filename)
+        delete_file(zip_with_path)
 
     return zip_ref.namelist()
 
@@ -44,6 +50,7 @@ group.add_argument('-s', '--series', type=str, help='comma separated list of num
 group.add_argument('-l', '--list', type=str, help='textfile including document list (line based) - document format e.g. 33.117')
 parser.add_argument('-v', '--major-version', type=str, help='comma separated list of numbers or characters representing 3GPP spec major version(s)')
 parser.add_argument('-e', '--extract', action="store_true", help='extracts the downloaded zip archives')
+parser.add_argument('-o', '--download-path', type=str, help='target path of download', default=SCRIPT_PATH)
 parser.add_argument('--pdf', action="store_true", help='tries to convert doc files to pdf')
 parser.add_argument('--latest', action="store_true", help='only latest (or latest major version if given) document version is downloaded')
 parser.add_argument('--purge', action="store_true", help='delete all byproducts of result e.g. delete zip file after extracting')
@@ -88,6 +95,8 @@ create_pdf = args.pdf
 purge = args.purge
 latest_only = args.latest
 major_versions = len(major_version_list) != 0 
+
+download_path = pathlib.Path(args.download_path)
 
 for series in doc_list.keys():
     ftp = FTP.FTP(BASE_ADDRESS)
@@ -147,21 +156,25 @@ for series in doc_list.keys():
             
             zip_filename = filename
            
-            if glob.glob(f"{zip_filename.split('.zip')[0]}*"):
-                print(f"Artifact of {zip_filename} exists. Skipping...")
+            base_name = zip_filename.split('.zip')[0]
+
+            if glob.glob(f"{(download_path / base_name).resolve()}*"):
+                print(f"Artifact of {zip_filename} exists in {download_path}. Skipping...")
                 continue
 
-            with open(zip_filename, "wb") as fp:
+            zip_with_path = (download_path / zip_filename).resolve()
+
+            with open(zip_with_path, "wb") as fp:
                 ftp.retrbinary(f"RETR {zip_filename}", fp.write)
-                print(f"{zip_filename} downloaded")
+                print(f"{zip_with_path} downloaded")
 
             if extract_after_download:
-                unzip_spec(zip_filename)
+                unzip_spec(zip_filename, download_path)
 
             if create_pdf:
-                unzipped = unzip_spec(zip_filename)
+                unzipped = unzip_spec(zip_filename, download_path)
 
                 for filename in unzipped:
                     if ".doc" not in filename and ".doxc" not in filename:
                         continue
-                    convert_to_pdf(filename)
+                    convert_to_pdf(filename, download_path)

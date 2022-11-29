@@ -98,7 +98,7 @@ major_versions = len(major_version_list) != 0
 
 download_path = pathlib.Path(args.download_path)
 
-for series in doc_list.keys():
+for series in list(doc_list.keys()):
     ftp = FTP.FTP(BASE_ADDRESS)
     ftp.login()
     ftp.cwd(BASE_PATH + f"/{series}_series")

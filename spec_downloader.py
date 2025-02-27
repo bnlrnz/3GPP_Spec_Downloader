@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/env python3
 
 import argparse
 import sys
@@ -115,7 +115,13 @@ for series in list(doc_list.keys()):
         if doc_number not in doc_list[ser_number] and download_all_docs is False:
             continue
         
-        ftp.cwd(BASE_PATH + f"/{series}_series/{ser_number}.{doc_number}")
+        query = BASE_PATH + f"/{series}_series/{ser_number}.{doc_number}"
+        print(query)
+
+        if ".txt" in query:
+            continue        
+
+        ftp.cwd(query)
 
         filenames = ftp.nlst()
         filenames.sort()

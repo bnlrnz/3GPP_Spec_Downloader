@@ -10,7 +10,7 @@ import zipfile
 from collections import defaultdict
 import pathlib
 
-BASE_ADDRESS = 'www.3gpp.org'
+BASE_ADDRESS = 'ftp.3gpp.org'
 BASE_PATH = '/Specs/archive'
 
 # path of this script

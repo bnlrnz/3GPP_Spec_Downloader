@@ -17,7 +17,7 @@ import tempfile
 import time
 import zipfile
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Callable, Dict, List, Optional, Tuple, TypeVar
 
 BASE_ADDRESS = "ftp.3gpp.org"
@@ -322,39 +322,67 @@ def process_archive(
     return success
 
 
-def process_archives(
-    zip_paths: List[pathlib.Path],
-    download_path: pathlib.Path,
-    extract: bool,
-    pdf: bool,
-    purge: bool,
-    jobs: int,
-) -> int:
-    """Process a batch of archives, optionally in parallel.
+class ArchiveProcessor:
+    """Extract and convert archives in the background.
 
-    Downloads stay sequential, but extracting and converting whole archives
-    is independent work, so running a few at a time uses the CPU without
-    opening more FTP connections.
+    Downloads stay sequential, but a finished archive is handed to a small
+    thread pool while the next one downloads, so conversion and network
+    transfer overlap. At most `2 * jobs` archives may be queued, which keeps
+    disk use bounded for long runs.
     """
 
-    def process(zip_path: pathlib.Path) -> bool:
+    def __init__(
+        self,
+        download_path: pathlib.Path,
+        extract: bool,
+        pdf: bool,
+        purge: bool,
+        jobs: int,
+    ) -> None:
+        self.download_path = download_path
+        self.extract = extract
+        self.pdf = pdf
+        self.purge = purge
+        self.failures = 0
+
+        self._pending: List[Future] = []
+        self._max_pending = max(1, jobs * 2)
+        self._executor = ThreadPoolExecutor(max_workers=max(1, jobs))
+
+    def _process(self, zip_path: pathlib.Path) -> bool:
         try:
-            return process_archive(zip_path, download_path, extract, pdf, purge)
+            return process_archive(
+                zip_path, self.download_path, self.extract, self.pdf, self.purge
+            )
         except Exception as exc:
-            # One bad archive must not abort a long batch.
+            # One bad archive must not abort a long run.
             print(
                 f"Failed to process {zip_path.name}: {exc}",
                 file=sys.stderr,
             )
             return False
 
-    if jobs <= 1 or len(zip_paths) <= 1:
-        results = [process(zip_path) for zip_path in zip_paths]
-    else:
-        with ThreadPoolExecutor(max_workers=min(jobs, len(zip_paths))) as executor:
-            results = list(executor.map(process, zip_paths))
+    def _collect(self, done) -> None:
+        for future in done:
+            if not future.result():
+                self.failures += 1
 
-    return sum(1 for processed in results if not processed)
+    def submit(self, zip_path: pathlib.Path) -> None:
+        """Queue an archive, waiting only when the queue is full."""
+        self._pending.append(self._executor.submit(self._process, zip_path))
+        if len(self._pending) >= self._max_pending:
+            done, not_done = wait(self._pending, return_when=FIRST_COMPLETED)
+            self._collect(done)
+            self._pending = list(not_done)
+
+    def close(self) -> None:
+        """Wait for all queued archives and shut the pool down."""
+        try:
+            done, _ = wait(self._pending)
+            self._collect(done)
+            self._pending = []
+        finally:
+            self._executor.shutdown(wait=True)
 
 
 def download_archive(
@@ -477,67 +505,60 @@ def process_series(
         if download_all_documents or document_number in requested_documents:
             documents.append((series_number, document_number))
 
-    # Keep the number of downloaded-but-unprocessed archives bounded so a
-    # long run does not fill the disk with ZIP files.
-    pending: List[pathlib.Path] = []
-    batch_size = max(1, jobs * 2)
+    processor = ArchiveProcessor(download_path, extract, pdf, purge, jobs)
 
-    def flush() -> None:
-        nonlocal failures
-        if not pending:
-            return
-        failures += process_archives(
-            pending, download_path, extract, pdf, purge, jobs
-        )
-        pending.clear()
+    try:
+        for series_number, document_number in sorted(documents):
+            query = f"{BASE_PATH}/{series}_series/{series_number}.{document_number}"
+            print(query)
 
-    for series_number, document_number in sorted(documents):
-        query = f"{BASE_PATH}/{series}_series/{series_number}.{document_number}"
-        print(query)
-
-        try:
-            filenames = list_directory(connection, query)
-        except ftplib.all_errors as exc:
-            print(f"Failed to list {query}: {exc}", file=sys.stderr)
-            failures += 1
-            continue
-
-        selected = select_versions(filenames, major_versions, latest_only)
-        if not selected:
-            print(f"No matching versions found in {query}", file=sys.stderr)
-            continue
-
-        for filename in selected:
-            base_name = filename[:-4]
-            zip_path = download_path / filename
-
-            if not force and output_exists(base_name, download_path, extract, pdf):
-                print(
-                    f"Requested artifact for {filename} exists in "
-                    f"{download_path}. Skipping..."
-                )
+            try:
+                filenames = list_directory(connection, query)
+            except ftplib.all_errors as exc:
+                print(f"Failed to list {query}: {exc}", file=sys.stderr)
+                failures += 1
                 continue
 
-            if zip_path.exists() and not force:
-                print(f"Using existing {zip_path.name}")
-            else:
-                try:
-                    connection.run(
-                        lambda ftp, name=filename, path=zip_path: download_archive(
-                            ftp, name, path
-                        )
+            selected = select_versions(filenames, major_versions, latest_only)
+            if not selected:
+                print(f"No matching versions found in {query}", file=sys.stderr)
+                continue
+
+            for filename in selected:
+                base_name = filename[:-4]
+                zip_path = download_path / filename
+
+                if not force and output_exists(
+                    base_name, download_path, extract, pdf
+                ):
+                    print(
+                        f"Requested artifact for {filename} exists in "
+                        f"{download_path}. Skipping..."
                     )
-                except ftplib.all_errors as exc:
-                    print(f"Failed to download {filename}: {exc}", file=sys.stderr)
-                    failures += 1
                     continue
 
-            pending.append(zip_path)
-            if len(pending) >= batch_size:
-                flush()
+                if zip_path.exists() and not force:
+                    print(f"Using existing {zip_path.name}")
+                else:
+                    try:
+                        connection.run(
+                            lambda ftp, name=filename, path=zip_path: download_archive(
+                                ftp, name, path
+                            )
+                        )
+                    except ftplib.all_errors as exc:
+                        print(
+                            f"Failed to download {filename}: {exc}",
+                            file=sys.stderr,
+                        )
+                        failures += 1
+                        continue
 
-    flush()
-    return failures
+                processor.submit(zip_path)
+    finally:
+        processor.close()
+
+    return failures + processor.failures
 
 
 def build_parser() -> argparse.ArgumentParser:

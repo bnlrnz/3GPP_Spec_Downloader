@@ -242,7 +242,7 @@ def test_process_archive_reports_archive_without_documents(tmp_path):
     assert zip_path.exists()
 
 
-def test_process_archives_runs_in_parallel(tmp_path, monkeypatch):
+def test_archive_processor_converts_in_parallel(tmp_path, monkeypatch):
     barrier = threading.Barrier(2, timeout=5)
 
     def fake_process(zip_path, *args, **kwargs):
@@ -251,11 +251,15 @@ def test_process_archives_runs_in_parallel(tmp_path, monkeypatch):
 
     monkeypatch.setattr(sd, "process_archive", fake_process)
 
-    zips = [tmp_path / "33116-j00.zip", tmp_path / "33117-j00.zip"]
-    assert sd.process_archives(zips, tmp_path, False, True, False, jobs=2) == 0
+    processor = sd.ArchiveProcessor(tmp_path, False, True, False, jobs=2)
+    processor.submit(tmp_path / "33116-j00.zip")
+    processor.submit(tmp_path / "33117-j00.zip")
+    processor.close()
+
+    assert processor.failures == 0
 
 
-def test_process_archives_counts_failures_and_continues(tmp_path, monkeypatch):
+def test_archive_processor_counts_failures_and_continues(tmp_path, monkeypatch):
     def fake_process(zip_path, *args, **kwargs):
         if zip_path.name == "33116-j00.zip":
             raise OSError("boom")
@@ -263,12 +267,41 @@ def test_process_archives_counts_failures_and_continues(tmp_path, monkeypatch):
 
     monkeypatch.setattr(sd, "process_archive", fake_process)
 
-    zips = [
-        tmp_path / "33116-j00.zip",
-        tmp_path / "33117-j00.zip",
-        tmp_path / "33118-j00.zip",
-    ]
-    assert sd.process_archives(zips, tmp_path, False, True, False, jobs=2) == 2
+    processor = sd.ArchiveProcessor(tmp_path, False, True, False, jobs=2)
+    for name in ("33116-j00.zip", "33117-j00.zip", "33118-j00.zip"):
+        processor.submit(tmp_path / name)
+    processor.close()
+
+    assert processor.failures == 2
+
+
+def test_archive_processor_submit_does_not_block_downloads(tmp_path, monkeypatch):
+    release = threading.Event()
+    started = threading.Event()
+
+    def fake_process(zip_path, *args, **kwargs):
+        started.set()
+        release.wait(timeout=5)
+        return True
+
+    monkeypatch.setattr(sd, "process_archive", fake_process)
+
+    processor = sd.ArchiveProcessor(tmp_path, False, True, False, jobs=2)
+    processor.submit(tmp_path / "33116-j00.zip")
+    assert started.wait(timeout=5)
+
+    # The queue bound is 2 * jobs; submitting below it must return while the
+    # conversion is still running.
+    submitter = threading.Thread(
+        target=processor.submit, args=(tmp_path / "33117-j00.zip",)
+    )
+    submitter.start()
+    submitter.join(timeout=5)
+
+    release.set()
+    assert not submitter.is_alive()
+    processor.close()
+    assert processor.failures == 0
 
 
 class _FailingFTP:

@@ -186,7 +186,9 @@ temporary user profile, then verifies that the expected PDF was created.
 
 Archives are extracted and converted in parallel (`--jobs`, default 4, capped
 by the CPU count). Downloads stay sequential to avoid opening extra FTP
-connections. Each conversion uses its own temporary LibreOffice profile, so
+connections, but they keep running while the pool converts, so both stages
+overlap. A bounded queue stops the downloader from racing ahead and filling
+the disk. Each conversion uses its own temporary LibreOffice profile, so
 parallel runs do not interfere. Raise `--jobs` on a fast machine; values above
 6 mostly waste memory.
 

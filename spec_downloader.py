@@ -6,7 +6,6 @@ Optionally extract the downloaded archives, convert the resulting
 """
 
 import argparse
-import contextlib
 import ftplib
 import glob
 import os
@@ -15,13 +14,23 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from collections import defaultdict
-from typing import Dict, List, Optional, Tuple
+from concurrent.futures import ThreadPoolExecutor
+from typing import Callable, Dict, List, Optional, Tuple, TypeVar
 
 BASE_ADDRESS = "ftp.3gpp.org"
 BASE_PATH = "/Specs/archive"
 FTP_TIMEOUT = 30
+FTP_RETRIES = 5
+FTP_RETRY_DELAY = 2.0
+
+# PDF conversion is process-bound. A small pool captures most of the speedup
+# without exhausting memory on large document lists.
+DEFAULT_JOBS = max(1, min(4, os.cpu_count() or 1))
+
+T = TypeVar("T")
 
 # Path of this script.
 SCRIPT_PATH = pathlib.Path(__file__).parent.resolve()
@@ -31,7 +40,10 @@ DOC_SUFFIXES = {".doc", ".docx"}
 
 def delete_file(filename: pathlib.Path) -> None:
     """Delete a file if it exists."""
-    filename.unlink(missing_ok=True)
+    try:
+        filename.unlink()
+    except FileNotFoundError:
+        pass
 
 
 def parse_document(token: str) -> Tuple[str, str]:
@@ -288,12 +300,13 @@ def process_archive(
         print(f"Failed to extract {zip_path.name}: {exc}", file=sys.stderr)
         return False
 
+    if not extracted:
+        print(f"No .doc/.docx files found in {zip_path.name}", file=sys.stderr)
+        return False
+
     success = True
 
     if pdf:
-        if not extracted:
-            print(f"No .doc/.docx files found in {zip_path.name}", file=sys.stderr)
-            success = False
         for member in extracted:
             doc_path = download_path / member
             if not convert_to_pdf(doc_path):
@@ -302,11 +315,46 @@ def process_archive(
             if purge:
                 delete_file(doc_path)
 
-    # Keep the archive if any requested conversion failed.
+    # Keep the archive if any requested step failed.
     if success and purge:
         delete_file(zip_path)
 
     return success
+
+
+def process_archives(
+    zip_paths: List[pathlib.Path],
+    download_path: pathlib.Path,
+    extract: bool,
+    pdf: bool,
+    purge: bool,
+    jobs: int,
+) -> int:
+    """Process a batch of archives, optionally in parallel.
+
+    Downloads stay sequential, but extracting and converting whole archives
+    is independent work, so running a few at a time uses the CPU without
+    opening more FTP connections.
+    """
+
+    def process(zip_path: pathlib.Path) -> bool:
+        try:
+            return process_archive(zip_path, download_path, extract, pdf, purge)
+        except Exception as exc:
+            # One bad archive must not abort a long batch.
+            print(
+                f"Failed to process {zip_path.name}: {exc}",
+                file=sys.stderr,
+            )
+            return False
+
+    if jobs <= 1 or len(zip_paths) <= 1:
+        results = [process(zip_path) for zip_path in zip_paths]
+    else:
+        with ThreadPoolExecutor(max_workers=min(jobs, len(zip_paths))) as executor:
+            results = list(executor.map(process, zip_paths))
+
+    return sum(1 for processed in results if not processed)
 
 
 def download_archive(
@@ -328,24 +376,78 @@ def download_archive(
     print(f"{destination} downloaded")
 
 
-@contextlib.contextmanager
-def ftp_session():
-    """Open an anonymous FTP session and always close it again."""
-    ftp = ftplib.FTP()
-    try:
+class FtpConnection:
+    """An FTP session that reconnects and retries flaky operations.
+
+    The 3GPP server occasionally resets connections or aborts a listing.
+    Every operation is retried with a growing delay, reconnecting first
+    because the control connection is unreliable after such an error.
+    """
+
+    def __init__(
+        self,
+        retries: int = FTP_RETRIES,
+        delay: float = FTP_RETRY_DELAY,
+    ) -> None:
+        self.retries = max(1, retries)
+        self.delay = delay
+        self._ftp: Optional[ftplib.FTP] = None
+
+    def close(self) -> None:
+        """Close the current session if one is open."""
+        if self._ftp is None:
+            return
+        try:
+            self._ftp.quit()
+        except ftplib.all_errors:
+            self._ftp.close()
+        self._ftp = None
+
+    def _connect(self) -> ftplib.FTP:
+        """Open a fresh anonymous session."""
+        self.close()
+        ftp = ftplib.FTP()
         ftp.connect(BASE_ADDRESS, timeout=FTP_TIMEOUT)
         ftp.login()
-        yield ftp
-    finally:
-        if ftp.sock is not None:
+        self._ftp = ftp
+        return ftp
+
+    def run(self, operation: Callable[[ftplib.FTP], T]) -> T:
+        """Run an FTP operation, retrying it on connection errors."""
+        for attempt in range(1, self.retries + 1):
             try:
-                ftp.quit()
-            except ftplib.all_errors:
-                ftp.close()
+                ftp = self._ftp if self._ftp is not None else self._connect()
+                return operation(ftp)
+            except ftplib.all_errors as exc:
+                self.close()
+                # A 5xx reply (missing file, denied login) will not improve
+                # by reconnecting; only retry transient failures.
+                if isinstance(exc, ftplib.error_perm) or attempt == self.retries:
+                    raise
+                wait = self.delay * attempt
+                print(
+                    f"FTP error: {exc}; retrying in {wait:g}s "
+                    f"(attempt {attempt}/{self.retries})",
+                    file=sys.stderr,
+                )
+                if wait > 0:
+                    time.sleep(wait)
+
+        raise AssertionError("unreachable")
+
+
+def list_directory(connection: FtpConnection, path: str) -> List[str]:
+    """Change into a directory and return its entry names."""
+
+    def operation(ftp: ftplib.FTP) -> List[str]:
+        ftp.cwd(path)
+        return [pathlib.PurePosixPath(name).name for name in ftp.nlst()]
+
+    return connection.run(operation)
 
 
 def process_series(
-    ftp: ftplib.FTP,
+    connection: FtpConnection,
     series: str,
     requested_documents: List[str],
     major_versions: List[str],
@@ -355,31 +457,46 @@ def process_series(
     pdf: bool,
     purge: bool,
     force: bool,
+    jobs: int,
 ) -> int:
     """Download and process all requested documents from one series."""
     failures = 0
     download_all_documents = not requested_documents
 
-    ftp.cwd(f"{BASE_PATH}/{series}_series")
+    try:
+        entries = list_directory(connection, f"{BASE_PATH}/{series}_series")
+    except ftplib.all_errors as exc:
+        print(f"Failed to list series {series}: {exc}", file=sys.stderr)
+        return failures + 1
 
     documents: List[Tuple[str, str]] = []
-    for raw_entry in ftp.nlst():
-        entry = pathlib.PurePosixPath(raw_entry).name
+    for entry in entries:
         if entry.startswith(".") or "." not in entry:
             continue
         series_number, document_number = entry.split(".", 1)
         if download_all_documents or document_number in requested_documents:
             documents.append((series_number, document_number))
 
+    # Keep the number of downloaded-but-unprocessed archives bounded so a
+    # long run does not fill the disk with ZIP files.
+    pending: List[pathlib.Path] = []
+    batch_size = max(1, jobs * 2)
+
+    def flush() -> None:
+        nonlocal failures
+        if not pending:
+            return
+        failures += process_archives(
+            pending, download_path, extract, pdf, purge, jobs
+        )
+        pending.clear()
+
     for series_number, document_number in sorted(documents):
         query = f"{BASE_PATH}/{series}_series/{series_number}.{document_number}"
         print(query)
 
         try:
-            ftp.cwd(query)
-            filenames = [
-                pathlib.PurePosixPath(name).name for name in ftp.nlst()
-            ]
+            filenames = list_directory(connection, query)
         except ftplib.all_errors as exc:
             print(f"Failed to list {query}: {exc}", file=sys.stderr)
             failures += 1
@@ -405,26 +522,21 @@ def process_series(
                 print(f"Using existing {zip_path.name}")
             else:
                 try:
-                    download_archive(ftp, filename, zip_path)
+                    connection.run(
+                        lambda ftp, name=filename, path=zip_path: download_archive(
+                            ftp, name, path
+                        )
+                    )
                 except ftplib.all_errors as exc:
                     print(f"Failed to download {filename}: {exc}", file=sys.stderr)
                     failures += 1
                     continue
 
-            try:
-                processed = process_archive(
-                    zip_path, download_path, extract, pdf, purge
-                )
-            except OSError as exc:
-                print(
-                    f"Failed to process {zip_path.name}: {exc}",
-                    file=sys.stderr,
-                )
-                processed = False
+            pending.append(zip_path)
+            if len(pending) >= batch_size:
+                flush()
 
-            if not processed:
-                failures += 1
-
+    flush()
     return failures
 
 
@@ -510,6 +622,27 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="download and process even if the requested output already exists",
     )
+    parser.add_argument(
+        "--retries",
+        type=int,
+        default=FTP_RETRIES,
+        metavar="N",
+        help=(
+            "attempts per FTP operation before giving up; failed operations "
+            f"are retried with a growing delay (default: {FTP_RETRIES})"
+        ),
+    )
+    parser.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        default=DEFAULT_JOBS,
+        metavar="N",
+        help=(
+            "number of archives extracted/converted in parallel; only "
+            f"affects --extract and --pdf (default: {DEFAULT_JOBS})"
+        ),
+    )
 
     return parser
 
@@ -520,6 +653,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.pdf and shutil.which("soffice") is None:
         parser.error("--pdf requires LibreOffice (soffice) in PATH")
+
+    if args.retries < 1:
+        parser.error("--retries must be at least 1")
+
+    if args.jobs < 1:
+        parser.error("--jobs must be at least 1")
 
     doc_list = collect_documents(args, parser)
     major_versions = parse_major_versions(args.major_version, parser)
@@ -535,12 +674,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     failures = 0
+    connection = FtpConnection(retries=args.retries)
 
-    for series in sorted(doc_list):
-        try:
-            with ftp_session() as ftp:
+    try:
+        for series in sorted(doc_list):
+            try:
                 failures += process_series(
-                    ftp=ftp,
+                    connection=connection,
                     series=series,
                     requested_documents=doc_list[series],
                     major_versions=major_versions,
@@ -550,19 +690,22 @@ def main(argv: Optional[List[str]] = None) -> int:
                     pdf=args.pdf,
                     purge=args.purge,
                     force=args.force,
+                    jobs=args.jobs,
                 )
-        except ftplib.all_errors as exc:
-            print(
-                f"FTP error while processing series {series}: {exc}",
-                file=sys.stderr,
-            )
-            failures += 1
-        except OSError as exc:
-            print(
-                f"I/O error while processing series {series}: {exc}",
-                file=sys.stderr,
-            )
-            failures += 1
+            except ftplib.all_errors as exc:
+                print(
+                    f"FTP error while processing series {series}: {exc}",
+                    file=sys.stderr,
+                )
+                failures += 1
+            except OSError as exc:
+                print(
+                    f"I/O error while processing series {series}: {exc}",
+                    file=sys.stderr,
+                )
+                failures += 1
+    finally:
+        connection.close()
 
     if failures:
         print(f"Finished with {failures} error(s).", file=sys.stderr)

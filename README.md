@@ -62,7 +62,7 @@ Download the latest Rel-20 SCAS documents into a separate directory:
 ```text
 usage: spec_downloader.py [-h] (-d DOCUMENT | -s SERIES | -l LIST)
                           [-v MAJOR_VERSION] [-e] [-o DOWNLOAD_PATH] [--pdf]
-                          [--latest] [--purge] [--force]
+                          [--latest] [--purge] [--force] [--retries N] [-j N]
 
 Downloads 3GPP specs. If no version parameter is given all versions are
 downloaded.
@@ -93,6 +93,11 @@ options:
                         source documents after successful pdf conversion
   --force               download and process even if the requested output
                         already exists
+  --retries N           attempts per FTP operation before giving up; failed
+                        operations are retried with a growing delay (default:
+                        5)
+  -j N, --jobs N        number of archives extracted/converted in parallel;
+                        only affects --extract and --pdf (default: 4)
 ```
 
 `-d`, `-s`, and `-l` are mutually exclusive.
@@ -160,12 +165,30 @@ in the output directory. The check depends on the requested work:
 Use `--force` to download and process again anyway. Without `--force`, an
 existing ZIP is reused instead of downloading it a second time.
 
+## Retries and resuming
+
+The 3GPP FTP server occasionally resets connections, which aborts a listing or
+download. Each FTP operation is retried up to `--retries` times (default 5)
+with a fresh connection and a growing delay, so transient failures do not end
+the run.
+
+Runs are also resumable: existing artifacts are skipped and an existing ZIP is
+reused. If a download or conversion still fails, fix the cause and run the same
+command again; only the missing work is repeated. Conversion failures keep the
+ZIP and source document so they can be retried.
+
 ## PDF conversion
 
 `--pdf` requires LibreOffice in `PATH`. The script runs it headlessly with a
 temporary user profile, then verifies that the expected PDF was created.
 
 `--pdf` extracts the source documents itself; adding `-e` is not necessary.
+
+Archives are extracted and converted in parallel (`--jobs`, default 4, capped
+by the CPU count). Downloads stay sequential to avoid opening extra FTP
+connections. Each conversion uses its own temporary LibreOffice profile, so
+parallel runs do not interfere. Raise `--jobs` on a fast machine; values above
+6 mostly waste memory.
 
 With `--purge`, the ZIP is deleted after successful extraction, and the source
 DOC/DOCX file is deleted after a successful PDF conversion. If a conversion
@@ -177,6 +200,9 @@ fails, the ZIP and source file are kept so the work can be retried.
   same archive tree is available over HTTPS at
   `https://www.3gpp.org/ftp/Specs/archive/...`, but this script currently uses
   FTP only.
+- **FTP errors such as `Connection reset by peer` or `Broken pipe`**: the
+  server dropped the connection. The script reconnects and retries
+  automatically; increase `--retries` if failures persist.
 - **`--pdf requires LibreOffice (soffice) in PATH`**: install LibreOffice or
   omit `--pdf`.
 - **A document is skipped unexpectedly**: its requested output already exists.

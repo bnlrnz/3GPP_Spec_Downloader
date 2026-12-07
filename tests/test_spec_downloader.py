@@ -1,3 +1,5 @@
+import ftplib
+import threading
 import zipfile
 
 import pytest
@@ -173,6 +175,102 @@ def test_process_archive_rejects_corrupt_zip(tmp_path):
     assert zip_path.exists()
 
 
+def _make_multi_archive(path, members):
+    with zipfile.ZipFile(path, "w") as archive:
+        for member in members:
+            archive.writestr(member, "document")
+    return path
+
+
+def test_process_archive_converts_multiple_documents_and_purges(
+    tmp_path, monkeypatch
+):
+    zip_path = _make_multi_archive(
+        tmp_path / "33117-k20.zip",
+        ["33117-k20.docx", "33117-k20-annex.docx"],
+    )
+    converted = []
+
+    def fake_convert(doc_path):
+        converted.append(doc_path.name)
+        doc_path.with_suffix(".pdf").write_text("pdf", encoding="utf-8")
+        return True
+
+    monkeypatch.setattr(sd, "convert_to_pdf", fake_convert)
+
+    assert sd.process_archive(
+        zip_path, tmp_path, extract=False, pdf=True, purge=True
+    )
+
+    assert sorted(converted) == ["33117-k20-annex.docx", "33117-k20.docx"]
+    assert not zip_path.exists()
+    assert not (tmp_path / "33117-k20.docx").exists()
+    assert (tmp_path / "33117-k20.pdf").exists()
+    assert (tmp_path / "33117-k20-annex.pdf").exists()
+
+
+def test_process_archive_keeps_sources_when_conversion_fails(tmp_path, monkeypatch):
+    zip_path = _make_multi_archive(
+        tmp_path / "33117-k20.zip",
+        ["33117-k20.docx", "33117-k20-annex.docx"],
+    )
+
+    def fake_convert(doc_path):
+        if doc_path.name == "33117-k20-annex.docx":
+            return False
+        doc_path.with_suffix(".pdf").write_text("pdf", encoding="utf-8")
+        return True
+
+    monkeypatch.setattr(sd, "convert_to_pdf", fake_convert)
+
+    assert not sd.process_archive(
+        zip_path, tmp_path, extract=False, pdf=True, purge=True
+    )
+
+    assert zip_path.exists()
+    assert (tmp_path / "33117-k20-annex.docx").exists()
+    # Successful conversions are still purged; the archive is kept for retry.
+    assert not (tmp_path / "33117-k20.docx").exists()
+
+
+def test_process_archive_reports_archive_without_documents(tmp_path):
+    zip_path = _make_multi_archive(tmp_path / "33117-k20.zip", ["readme.txt"])
+
+    assert not sd.process_archive(
+        zip_path, tmp_path, extract=True, pdf=False, purge=True
+    )
+    assert zip_path.exists()
+
+
+def test_process_archives_runs_in_parallel(tmp_path, monkeypatch):
+    barrier = threading.Barrier(2, timeout=5)
+
+    def fake_process(zip_path, *args, **kwargs):
+        barrier.wait()
+        return True
+
+    monkeypatch.setattr(sd, "process_archive", fake_process)
+
+    zips = [tmp_path / "33116-j00.zip", tmp_path / "33117-j00.zip"]
+    assert sd.process_archives(zips, tmp_path, False, True, False, jobs=2) == 0
+
+
+def test_process_archives_counts_failures_and_continues(tmp_path, monkeypatch):
+    def fake_process(zip_path, *args, **kwargs):
+        if zip_path.name == "33116-j00.zip":
+            raise OSError("boom")
+        return zip_path.name != "33117-j00.zip"
+
+    monkeypatch.setattr(sd, "process_archive", fake_process)
+
+    zips = [
+        tmp_path / "33116-j00.zip",
+        tmp_path / "33117-j00.zip",
+        tmp_path / "33118-j00.zip",
+    ]
+    assert sd.process_archives(zips, tmp_path, False, True, False, jobs=2) == 2
+
+
 class _FailingFTP:
     def retrbinary(self, command, callback):
         callback(b"partial data")
@@ -186,4 +284,114 @@ def test_download_archive_removes_partial_file_on_failure(tmp_path):
         sd.download_archive(_FailingFTP(), "33117-k20.zip", destination)
 
     assert not destination.exists()
+    assert not list(tmp_path.glob("*.part"))
+
+
+class _FlakyFTP:
+    def __init__(self, failures):
+        self.failures = failures
+        self.calls = 0
+
+    def nlst(self):
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise OSError("connection reset by peer")
+        return ["/Specs/archive/33_series/33117-k20.zip"]
+
+    def quit(self):
+        pass
+
+
+def _connection_with(fake, retries=3):
+    connection = sd.FtpConnection(retries=retries, delay=0)
+    connection._ftp = fake
+    connection._connect = lambda: fake
+    return connection
+
+
+def test_ftp_connection_retries_after_connection_error():
+    fake = _FlakyFTP(failures=2)
+    connection = _connection_with(fake)
+
+    assert connection.run(lambda ftp: ftp.nlst()) == [
+        "/Specs/archive/33_series/33117-k20.zip"
+    ]
+    assert fake.calls == 3
+
+
+def test_ftp_connection_does_not_retry_permanent_errors():
+    class _MissingFileFTP(_FlakyFTP):
+        def nlst(self):
+            self.calls += 1
+            raise ftplib.error_perm("550 The system cannot find the file specified.")
+
+    fake = _MissingFileFTP(failures=0)
+    connection = _connection_with(fake)
+
+    with pytest.raises(ftplib.error_perm):
+        connection.run(lambda ftp: ftp.nlst())
+
+    assert fake.calls == 1
+
+
+def test_ftp_connection_gives_up_after_last_attempt():
+    fake = _FlakyFTP(failures=5)
+    connection = _connection_with(fake, retries=2)
+
+    with pytest.raises(OSError):
+        connection.run(lambda ftp: ftp.nlst())
+
+    assert fake.calls == 2
+
+
+class _DirectoryFTP:
+    def __init__(self):
+        self.directory = None
+
+    def cwd(self, path):
+        self.directory = path
+
+    def nlst(self):
+        return ["/Specs/archive/33_series/33.117", "README.txt"]
+
+    def quit(self):
+        pass
+
+
+def test_list_directory_changes_directory_and_returns_names():
+    fake = _DirectoryFTP()
+    connection = _connection_with(fake)
+
+    assert sd.list_directory(connection, "/Specs/archive/33_series") == [
+        "33.117",
+        "README.txt",
+    ]
+    assert fake.directory == "/Specs/archive/33_series"
+
+
+class _FlakyDownloadFTP:
+    def __init__(self, failures):
+        self.failures = failures
+        self.calls = 0
+
+    def retrbinary(self, command, callback):
+        self.calls += 1
+        if self.calls <= self.failures:
+            callback(b"partial data")
+            raise OSError("broken pipe")
+        callback(b"complete data")
+
+    def quit(self):
+        pass
+
+
+def test_download_retries_and_leaves_only_complete_file(tmp_path):
+    destination = tmp_path / "33117-k20.zip"
+    connection = _connection_with(_FlakyDownloadFTP(failures=1))
+
+    connection.run(
+        lambda ftp: sd.download_archive(ftp, "33117-k20.zip", destination)
+    )
+
+    assert destination.read_bytes() == b"complete data"
     assert not list(tmp_path.glob("*.part"))

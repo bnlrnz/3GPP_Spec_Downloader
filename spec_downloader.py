@@ -10,7 +10,9 @@ import ftplib
 import glob
 import os
 import pathlib
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -22,9 +24,13 @@ from typing import Callable, Dict, List, Optional, Tuple, TypeVar
 
 BASE_ADDRESS = "ftp.3gpp.org"
 BASE_PATH = "/Specs/archive"
+PDF_BASE_PATH = "/Specs/PDF"
 FTP_TIMEOUT = 30
 FTP_RETRIES = 5
 FTP_RETRY_DELAY = 2.0
+CONVERSION_TIMEOUT = 600.0
+_PDF_SNAPSHOT_RE = re.compile(r"^\d{4}-\d{2}$")
+_RELEASE_DIR_RE = re.compile(r"^Rel-(\d+)$")
 
 # PDF conversion is process-bound. A small pool captures most of the speedup
 # without exhausting memory on large document lists.
@@ -164,13 +170,17 @@ def collect_documents(args: argparse.Namespace, parser: argparse.ArgumentParser)
 
 
 def version_of(filename: str) -> Optional[str]:
-    """Return the version part of an archive filename.
+    """Return the version part of a spec filename.
 
-    The archive name is <document>-<version>.zip. Document identifiers may
-    themselves contain hyphens (e.g. 33129-1-010.zip), so only the last
-    hyphen separates the version.
+    Names are <document>-<version>.zip or <document>-<version>.pdf. Document
+    identifiers may themselves contain hyphens (e.g. 33129-1-010.zip), so only
+    the last hyphen separates the version.
     """
-    stem = filename[:-4] if filename.lower().endswith(".zip") else filename
+    stem = filename
+    for suffix in (".zip", ".pdf"):
+        if filename.lower().endswith(suffix):
+            stem = filename[: -len(suffix)]
+            break
     document, separator, version = stem.rpartition("-")
     if not separator or not document or not version:
         return None
@@ -178,11 +188,16 @@ def version_of(filename: str) -> Optional[str]:
 
 
 def select_versions(
-    filenames: List[str], major_versions: List[str], latest_only: bool
+    filenames: List[str],
+    major_versions: List[str],
+    latest_only: bool,
+    suffix: Optional[str] = ".zip",
 ) -> List[str]:
-    """Select archive filenames for the requested major versions."""
+    """Select filenames for the requested major versions."""
     archives = sorted(
-        filename for filename in filenames if filename.lower().endswith(".zip")
+        filename
+        for filename in filenames
+        if suffix is None or filename.lower().endswith(suffix)
     )
 
     if not major_versions:
@@ -213,6 +228,43 @@ def select_versions(
     return selected
 
 
+def select_downloads(
+    archive_filenames: List[str],
+    pdf_filenames: List[str],
+    major_versions: List[str],
+    latest_only: bool,
+    prefer_pdf: bool = False,
+) -> List[str]:
+    """Pick the selected versions, preferring a PDF over the same archive."""
+    if prefer_pdf:
+        pdf_selected = select_versions(
+            pdf_filenames, major_versions, latest_only, suffix=".pdf"
+        )
+        if pdf_selected:
+            return pdf_selected
+    chosen: Dict[str, str] = {}
+    for filename in archive_filenames:
+        if filename.lower().endswith(".zip"):
+            chosen[filename[:-4]] = filename
+    for filename in pdf_filenames:
+        if filename.lower().endswith(".pdf"):
+            # Same version available directly as PDF: avoid ZIP + LibreOffice.
+            chosen[filename[:-4]] = filename
+    return select_versions(list(chosen.values()), major_versions, latest_only, suffix=None)
+
+
+def release_letter(directory: str) -> Optional[str]:
+    """Map a PDF release directory name such as Rel-20 to major version 'k'."""
+    match = _RELEASE_DIR_RE.fullmatch(directory)
+    if not match:
+        return None
+    number = int(match.group(1))
+    if number < 10:
+        return None
+    letter = chr(ord("a") + number - 10)
+    return letter if "a" <= letter <= "z" else None
+
+
 def output_exists(
     base_name: str, path: pathlib.Path, extract: bool, pdf: bool
 ) -> bool:
@@ -229,7 +281,14 @@ def output_exists(
     return (path / f"{base_name}.zip").exists()
 
 
-def convert_to_pdf(doc_path: pathlib.Path) -> bool:
+def _signal_name(number: int) -> str:
+    try:
+        return signal.Signals(number).name
+    except ValueError:
+        return f"signal {number}"
+
+
+def convert_to_pdf(doc_path: pathlib.Path, timeout: float = CONVERSION_TIMEOUT) -> bool:
     """Convert one .doc/.docx file to PDF using LibreOffice."""
     if shutil.which("soffice") is None:
         print(
@@ -249,33 +308,54 @@ def convert_to_pdf(doc_path: pathlib.Path) -> bool:
                 tempfile.TemporaryDirectory(
                     prefix=".3gpp-convert-", dir=doc_path.parent
                 ) as output_dir:
-            result = subprocess.run(
-                [
-                    "soffice",
-                    "--headless",
-                    "--norestore",
-                    f"-env:UserInstallation={pathlib.Path(profile).resolve().as_uri()}",
-                    "--convert-to",
-                    "pdf:writer_pdf_Export",
-                    "--outdir",
-                    output_dir,
-                    str(doc_path),
-                ],
-                check=False,
+            command = [
+                "soffice",
+                "--headless",
+                "--norestore",
+                f"-env:UserInstallation={pathlib.Path(profile).resolve().as_uri()}",
+                "--convert-to",
+                "pdf:writer_pdf_Export",
+                "--outdir",
+                output_dir,
+                str(doc_path),
+            ]
+            process = subprocess.Popen(
+                command,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                start_new_session=True,
             )
+            try:
+                stdout, stderr = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except (ProcessLookupError, OSError):
+                    process.kill()
+                process.communicate()
+                print(
+                    f"Failed to convert {doc_path.name} "
+                    f"(timed out after {timeout:g}s)",
+                    file=sys.stderr,
+                )
+                return False
+            returncode = process.returncode
 
-            if result.returncode != 0:
+            if returncode != 0:
                 details = "\n".join(
-                    (result.stderr or result.stdout or "").splitlines()[-20:]
+                    (stderr or stdout or "").splitlines()[-20:]
                 ).strip()
                 if details:
                     print(details, file=sys.stderr)
+                reason = (
+                    f"killed by {_signal_name(-returncode)}"
+                    if returncode < 0
+                    else f"soffice exit code {returncode}"
+                )
                 print(
-                    f"Failed to convert {doc_path.name} "
-                    f"(soffice exit code {result.returncode})",
+                    f"Failed to convert {doc_path.name} ({reason}); "
+                    f"source document kept in {doc_path.parent}",
                     file=sys.stderr,
                 )
                 return False
@@ -323,6 +403,7 @@ def process_archive(
     extract: bool,
     pdf: bool,
     purge: bool,
+    conversion_timeout: float = CONVERSION_TIMEOUT,
 ) -> bool:
     """Extract and/or convert one archive. Remove intermediates on success."""
     if not (extract or pdf):
@@ -343,7 +424,7 @@ def process_archive(
     if pdf:
         for member in extracted:
             doc_path = download_path / member
-            if not convert_to_pdf(doc_path):
+            if not convert_to_pdf(doc_path, timeout=conversion_timeout):
                 success = False
                 continue
             if purge:
@@ -372,21 +453,31 @@ class ArchiveProcessor:
         pdf: bool,
         purge: bool,
         jobs: int,
+        conversion_timeout: float = CONVERSION_TIMEOUT,
     ) -> None:
         self.download_path = download_path
         self.extract = extract
         self.pdf = pdf
         self.purge = purge
+        self.jobs = jobs
+        self.conversion_timeout = conversion_timeout
         self.failures = 0
+        self.failure_details: List[str] = []
 
         self._pending: List[Future] = []
+        self._names: Dict[Future, str] = {}
         self._max_pending = max(1, jobs * 2)
         self._executor = ThreadPoolExecutor(max_workers=max(1, jobs))
 
     def _process(self, zip_path: pathlib.Path) -> bool:
         try:
             return process_archive(
-                zip_path, self.download_path, self.extract, self.pdf, self.purge
+                zip_path,
+                self.download_path,
+                self.extract,
+                self.pdf,
+                self.purge,
+                conversion_timeout=self.conversion_timeout,
             )
         except Exception as exc:
             # One bad archive must not abort a long run.
@@ -400,10 +491,17 @@ class ArchiveProcessor:
         for future in done:
             if not future.result():
                 self.failures += 1
+                name = self._names.pop(future, None)
+                if name:
+                    self.failure_details.append(
+                        f"{name}: conversion failed; source document kept for download"
+                    )
 
     def submit(self, zip_path: pathlib.Path) -> None:
         """Queue an archive, waiting only when the queue is full."""
-        self._pending.append(self._executor.submit(self._process, zip_path))
+        future = self._executor.submit(self._process, zip_path)
+        self._names[future] = zip_path.stem
+        self._pending.append(future)
         if len(self._pending) >= self._max_pending:
             done, not_done = wait(self._pending, return_when=FIRST_COMPLETED)
             self._collect(done)
@@ -481,10 +579,13 @@ class FtpConnection:
                 ftp = self._ftp if self._ftp is not None else self._connect()
                 return operation(ftp)
             except ftplib.all_errors as exc:
-                self.close()
                 # A 5xx reply (missing file, denied login) will not improve
-                # by reconnecting; only retry transient failures.
-                if isinstance(exc, ftplib.error_perm) or attempt == self.retries:
+                # by reconnecting; only retry transient failures. Keep the
+                # session open for permanent errors such as absent PDF dirs.
+                if isinstance(exc, ftplib.error_perm):
+                    raise
+                self.close()
+                if attempt == self.retries:
                     raise
                 wait = self.delay * attempt
                 print(
@@ -508,6 +609,95 @@ def list_directory(connection: FtpConnection, path: str) -> List[str]:
     return connection.run(operation)
 
 
+def list_directory_optional(connection: FtpConnection, path: str) -> List[str]:
+    """List a directory, treating a missing/permission-denied path as empty."""
+    try:
+        return list_directory(connection, path)
+    except ftplib.error_perm:
+        return []
+
+
+class PdfSource:
+    """Direct PDF releases under /Specs/PDF/<snapshot>/Rel-NN/<series>_series."""
+
+    def __init__(
+        self,
+        connection: FtpConnection,
+        snapshot_path: str,
+        release_dirs: List[str],
+    ) -> None:
+        self.connection = connection
+        self.snapshot_path = snapshot_path
+        self.release_dirs = release_dirs
+        self._series: Dict[str, Dict[str, str]] = {}
+
+    def for_series(self, series: str) -> Dict[str, str]:
+        """Map PDF filename -> full remote path for one series."""
+        if series not in self._series:
+            files: Dict[str, str] = {}
+            for release_dir in self.release_dirs:
+                directory = f"{self.snapshot_path}/{release_dir}/{series}_series"
+                for name in list_directory_optional(self.connection, directory):
+                    if name.lower().endswith(".pdf"):
+                        files[name] = f"{directory}/{name}"
+            self._series[series] = files
+        return self._series[series]
+
+    def for_document(
+        self, series: str, series_number: str, document_number: str
+    ) -> Dict[str, str]:
+        prefix = f"{series_number}{document_number}-"
+        return {
+            name: remote_path
+            for name, remote_path in self.for_series(series).items()
+            if name.startswith(prefix)
+        }
+
+
+def discover_pdf_source(
+    connection: FtpConnection, major_versions: List[str]
+) -> Optional[PdfSource]:
+    """Find the newest PDF snapshot and release dirs matching the filters."""
+    try:
+        entries = list_directory(connection, PDF_BASE_PATH)
+    except ftplib.all_errors as exc:
+        print(
+            f"PDF source unavailable ({exc}); using archive conversion",
+            file=sys.stderr,
+        )
+        return None
+    snapshots = sorted(
+        (entry for entry in entries if _PDF_SNAPSHOT_RE.fullmatch(entry)),
+        reverse=True,
+    )
+    if not snapshots:
+        return None
+    snapshot_path = f"{PDF_BASE_PATH}/{snapshots[0]}"
+    try:
+        entries = list_directory(connection, snapshot_path)
+    except ftplib.all_errors as exc:
+        print(
+            f"Failed to list PDF snapshot {snapshot_path} ({exc}); "
+            "using archive conversion",
+            file=sys.stderr,
+        )
+        return None
+    releases = sorted(
+        entry
+        for entry in entries
+        if release_letter(entry) is not None
+        and (not major_versions or release_letter(entry) in major_versions)
+    )
+    if not releases:
+        return None
+    return PdfSource(connection, snapshot_path, releases)
+
+
+def _record_failure(failures_out: Optional[List[str]], message: str) -> None:
+    if failures_out is not None:
+        failures_out.append(message)
+
+
 def process_series(
     connection: FtpConnection,
     series: str,
@@ -520,6 +710,10 @@ def process_series(
     purge: bool,
     force: bool,
     jobs: int,
+    pdf_source: Optional[PdfSource] = None,
+    prefer_pdf: bool = False,
+    conversion_timeout: float = CONVERSION_TIMEOUT,
+    failures_out: Optional[List[str]] = None,
 ) -> int:
     """Download and process all requested documents from one series."""
     failures = 0
@@ -529,6 +723,7 @@ def process_series(
         entries = list_directory(connection, f"{BASE_PATH}/{series}_series")
     except ftplib.all_errors as exc:
         print(f"Failed to list series {series}: {exc}", file=sys.stderr)
+        _record_failure(failures_out, f"series {series}: {exc}")
         return failures + 1
 
     documents: List[Tuple[str, str]] = []
@@ -539,7 +734,9 @@ def process_series(
         if download_all_documents or document_number in requested_documents:
             documents.append((series_number, document_number))
 
-    processor = ArchiveProcessor(download_path, extract, pdf, purge, jobs)
+    processor = ArchiveProcessor(
+        download_path, extract, pdf, purge, jobs, conversion_timeout=conversion_timeout
+    )
 
     try:
         for series_number, document_number in sorted(documents):
@@ -551,16 +748,35 @@ def process_series(
             except ftplib.all_errors as exc:
                 print(f"Failed to list {query}: {exc}", file=sys.stderr)
                 failures += 1
+                _record_failure(failures_out, f"{series}.{document_number}: listing failed: {exc}")
                 continue
 
-            selected = select_versions(filenames, major_versions, latest_only)
+            pdf_paths: Dict[str, str] = {}
+            if pdf_source is not None:
+                try:
+                    pdf_paths = pdf_source.for_document(
+                        series, series_number, document_number
+                    )
+                except ftplib.all_errors as exc:
+                    print(
+                        f"Failed to list PDF source for {series}.{document_number}: "
+                        f"{exc}; falling back to archives",
+                        file=sys.stderr,
+                    )
+
+            selected = select_downloads(
+                filenames,
+                list(pdf_paths),
+                major_versions,
+                latest_only,
+                prefer_pdf=prefer_pdf,
+            )
             if not selected:
                 print(f"No matching versions found in {query}", file=sys.stderr)
                 continue
 
             for filename in selected:
                 base_name = filename[:-4]
-                zip_path = download_path / filename
 
                 if not force and output_exists(
                     base_name, download_path, extract, pdf
@@ -571,12 +787,15 @@ def process_series(
                     )
                     continue
 
-                if zip_path.exists() and not force:
-                    print(f"Using existing {zip_path.name}")
+                destination = download_path / filename
+                remote_path = pdf_paths.get(filename) or f"{query}/{filename}"
+
+                if destination.exists() and not force:
+                    print(f"Using existing {destination.name}")
                 else:
                     try:
                         connection.run(
-                            lambda ftp, name=filename, path=zip_path: download_archive(
+                            lambda ftp, name=remote_path, path=destination: download_archive(
                                 ftp, name, path
                             )
                         )
@@ -586,11 +805,16 @@ def process_series(
                             file=sys.stderr,
                         )
                         failures += 1
+                        _record_failure(failures_out, f"{filename}: download failed: {exc}")
                         continue
 
-                processor.submit(zip_path)
+                if filename.lower().endswith(".pdf"):
+                    continue
+                processor.submit(destination)
     finally:
         processor.close()
+        if failures_out is not None:
+            failures_out.extend(processor.failure_details)
 
     return failures + processor.failures
 
@@ -654,7 +878,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--pdf",
         action="store_true",
-        help="extracts .doc/.docx files and tries to convert them to pdf",
+        help=(
+            "download direct PDFs when available, otherwise extract .doc/.docx "
+            "from archives and convert them to pdf"
+        ),
+    )
+    parser.add_argument(
+        "--prefer-pdf",
+        action="store_true",
+        help=(
+            "with --pdf, use the direct PDF snapshot even when the archive has "
+            "a newer version (never downgrade by default)"
+        ),
     )
     parser.add_argument(
         "--latest",
@@ -688,6 +923,16 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--conversion-timeout",
+        type=float,
+        default=CONVERSION_TIMEOUT,
+        metavar="N",
+        help=(
+            "seconds allowed for one LibreOffice conversion before it is "
+            f"aborted (default: {CONVERSION_TIMEOUT:g})"
+        ),
+    )
+    parser.add_argument(
         "-j",
         "--jobs",
         type=int,
@@ -709,11 +954,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.pdf and shutil.which("soffice") is None:
         parser.error("--pdf requires LibreOffice (soffice) in PATH")
 
+    if args.prefer_pdf and not args.pdf:
+        parser.error("--prefer-pdf requires --pdf")
+
+    if args.prefer_pdf and args.extract:
+        parser.error("--prefer-pdf cannot be combined with --extract")
+
     if args.retries < 1:
         parser.error("--retries must be at least 1")
 
     if args.jobs < 1:
         parser.error("--jobs must be at least 1")
+
+    if args.conversion_timeout <= 0:
+        parser.error("--conversion-timeout must be positive")
 
     doc_list = collect_documents(args, parser)
     major_versions = parse_major_versions(args.major_version, parser)
@@ -731,7 +985,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     cleanup_partial_downloads(download_path)
 
     failures = 0
+    failure_details: List[str] = []
     connection = FtpConnection(retries=args.retries)
+    pdf_source = (
+        discover_pdf_source(connection, major_versions)
+        if args.pdf and not args.extract
+        else None
+    )
 
     try:
         for series in sorted(doc_list):
@@ -748,6 +1008,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     purge=args.purge,
                     force=args.force,
                     jobs=args.jobs,
+                    pdf_source=pdf_source,
+                    prefer_pdf=args.prefer_pdf,
+                    conversion_timeout=args.conversion_timeout,
+                    failures_out=failure_details,
                 )
             except ftplib.all_errors as exc:
                 print(
@@ -755,17 +1019,25 @@ def main(argv: Optional[List[str]] = None) -> int:
                     file=sys.stderr,
                 )
                 failures += 1
+                _record_failure(failure_details, f"series {series}: {exc}")
             except OSError as exc:
                 print(
                     f"I/O error while processing series {series}: {exc}",
                     file=sys.stderr,
                 )
                 failures += 1
+                _record_failure(failure_details, f"series {series}: {exc}")
     finally:
         connection.close()
 
     if failures:
         print(f"Finished with {failures} error(s).", file=sys.stderr)
+        seen = set()
+        for detail in failure_details:
+            if detail in seen:
+                continue
+            seen.add(detail)
+            print(f"  - {detail}", file=sys.stderr)
         return 1
 
     return 0

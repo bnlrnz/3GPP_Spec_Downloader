@@ -44,7 +44,60 @@ def test_read_list_file_reports_line_numbers(tmp_path):
 def test_version_of_handles_multi_part_documents():
     assert sd.version_of("33117-k20.zip") == "k20"
     assert sd.version_of("33129-1-010.zip") == "010"
+    assert sd.version_of("23502-k40.pdf") == "k40"
+    assert sd.version_of("23700-39-k10.pdf") == "k10"
     assert sd.version_of("README") is None
+
+
+def test_select_downloads_prefers_pdf_for_same_version():
+    assert sd.select_downloads(
+        ["23502-k30.zip", "23502-k40.zip"],
+        ["23502-k30.pdf"],
+        [],
+        True,
+    ) == ["23502-k40.zip"]
+    assert sd.select_downloads(
+        ["23502-k30.zip"],
+        ["23502-k30.pdf"],
+        [],
+        True,
+    ) == ["23502-k30.pdf"]
+
+
+def test_select_downloads_keeps_newer_archive_over_older_pdf():
+    assert sd.select_downloads(
+        ["23502-k30.zip", "23502-k40.zip"],
+        ["23502-k30.pdf"],
+        [],
+        True,
+    ) == ["23502-k40.zip"]
+
+
+def test_select_downloads_prefer_pdf_accepts_older_pdf_snapshot():
+    assert sd.select_downloads(
+        ["23502-k30.zip", "23502-k40.zip"],
+        ["23502-k30.pdf"],
+        [],
+        True,
+        prefer_pdf=True,
+    ) == ["23502-k30.pdf"]
+
+
+def test_select_downloads_prefer_pdf_falls_back_when_no_pdf_matches_filters():
+    assert sd.select_downloads(
+        ["23502-j90.zip", "23502-k40.zip"],
+        ["23502-k30.pdf"],
+        ["j"],
+        True,
+        prefer_pdf=True,
+    ) == ["23502-j90.zip"]
+
+
+def test_release_letter_maps_pdf_release_dirs():
+    assert sd.release_letter("Rel-14") == "e"
+    assert sd.release_letter("Rel-20") == "k"
+    assert sd.release_letter("Rel-21") == "l"
+    assert sd.release_letter("other") is None
 
 
 def test_select_all_versions_without_filters():
@@ -192,7 +245,7 @@ def test_process_archive_converts_multiple_documents_and_purges(
     )
     converted = []
 
-    def fake_convert(doc_path):
+    def fake_convert(doc_path, **kwargs):
         converted.append(doc_path.name)
         doc_path.with_suffix(".pdf").write_text("pdf", encoding="utf-8")
         return True
@@ -216,7 +269,7 @@ def test_process_archive_keeps_sources_when_conversion_fails(tmp_path, monkeypat
         ["33117-k20.docx", "33117-k20-annex.docx"],
     )
 
-    def fake_convert(doc_path):
+    def fake_convert(doc_path, **kwargs):
         if doc_path.name == "33117-k20-annex.docx":
             return False
         doc_path.with_suffix(".pdf").write_text("pdf", encoding="utf-8")
@@ -338,14 +391,21 @@ def test_convert_to_pdf_writes_atomically(tmp_path, monkeypatch):
     monkeypatch.setattr(sd.shutil, "which", lambda name: "/usr/bin/soffice")
     seen = {}
 
-    def fake_run(argv, **kwargs):
+    class FakeProcess:
+        pid = 12345
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return "", ""
+
+    def fake_popen(argv, **kwargs):
         output_dir = Path(argv[argv.index("--outdir") + 1])
         seen["output_dir"] = output_dir
         assert output_dir != tmp_path
         (output_dir / "33117-k20.pdf").write_bytes(b"pdf")
-        return sd.subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return FakeProcess()
 
-    monkeypatch.setattr(sd.subprocess, "run", fake_run)
+    monkeypatch.setattr(sd.subprocess, "Popen", fake_popen)
 
     assert sd.convert_to_pdf(doc)
     assert (tmp_path / "33117-k20.pdf").read_bytes() == b"pdf"
@@ -359,16 +419,210 @@ def test_convert_to_pdf_failure_does_not_leave_partial_pdf(tmp_path, monkeypatch
     final_pdf.write_bytes(b"previous")
     monkeypatch.setattr(sd.shutil, "which", lambda name: "/usr/bin/soffice")
 
-    def fake_run(argv, **kwargs):
+    class FakeProcess:
+        pid = 12345
+        returncode = -9
+
+        def communicate(self, timeout=None):
+            return "", "killed"
+
+    def fake_popen(argv, **kwargs):
         output_dir = Path(argv[argv.index("--outdir") + 1])
         (output_dir / "33117-k20.pdf").write_bytes(b"truncated")
-        return sd.subprocess.CompletedProcess(argv, -9, stdout="", stderr="killed")
+        return FakeProcess()
 
-    monkeypatch.setattr(sd.subprocess, "run", fake_run)
+    monkeypatch.setattr(sd.subprocess, "Popen", fake_popen)
 
     assert not sd.convert_to_pdf(doc)
     assert final_pdf.read_bytes() == b"previous"
     assert not list(tmp_path.glob(".3gpp-convert-*"))
+
+
+def test_convert_to_pdf_timeout_kills_process_group(tmp_path, monkeypatch):
+    doc = tmp_path / "33117-k20.docx"
+    doc.write_bytes(b"doc")
+    monkeypatch.setattr(sd.shutil, "which", lambda name: "/usr/bin/soffice")
+    killed = []
+
+    class FakeProcess:
+        pid = 424242
+        returncode = -9
+
+        def __init__(self):
+            self.timed_out = False
+
+        def communicate(self, timeout=None):
+            if timeout is not None and not self.timed_out:
+                self.timed_out = True
+                raise sd.subprocess.TimeoutExpired("soffice", timeout)
+            return "", ""
+
+    monkeypatch.setattr(sd.subprocess, "Popen", lambda argv, **kw: FakeProcess())
+    monkeypatch.setattr(
+        sd.os, "killpg", lambda pid, sig: killed.append((pid, sig))
+    )
+
+    assert not sd.convert_to_pdf(doc, timeout=3)
+    assert killed == [(424242, sd.signal.SIGKILL)]
+    assert not (tmp_path / "33117-k20.pdf").exists()
+
+
+class _ListingConnection:
+    def __init__(self, directories):
+        self.directories = directories
+        self.current = None
+        self.downloads = []
+
+    def run(self, operation):
+        return operation(self)
+
+    def cwd(self, path):
+        if path not in self.directories:
+            raise ftplib.error_perm("550 No such directory")
+        self.current = path
+
+    def nlst(self):
+        return self.directories[self.current]
+
+    def retrbinary(self, command, callback):
+        self.downloads.append(command)
+        callback(b"pdf" if command.lower().endswith(".pdf") else b"zip")
+
+    def quit(self):
+        pass
+
+
+def test_pdf_source_lists_pdfs_across_release_dirs():
+    connection = _ListingConnection({
+        "/Specs/PDF/2026-09/Rel-19/23_series": ["23502-j90.pdf", "23501-j80.pdf"],
+        "/Specs/PDF/2026-09/Rel-20/23_series": ["23502-k30.pdf"],
+    })
+    source = sd.PdfSource(connection, "/Specs/PDF/2026-09", ["Rel-19", "Rel-20"])
+
+    assert source.for_document("23", "23", "502") == {
+        "23502-j90.pdf": "/Specs/PDF/2026-09/Rel-19/23_series/23502-j90.pdf",
+        "23502-k30.pdf": "/Specs/PDF/2026-09/Rel-20/23_series/23502-k30.pdf",
+    }
+
+
+def test_discover_pdf_source_picks_newest_snapshot_and_release_filter():
+    connection = _ListingConnection({
+        "/Specs/PDF": ["2026-06", "2026-09", "Readme.txt"],
+        "/Specs/PDF/2026-09": ["Rel-19", "Rel-20", "Readme.txt"],
+    })
+
+    source = sd.discover_pdf_source(connection, ["k"])
+    assert isinstance(source, sd.PdfSource)
+    assert source.snapshot_path == "/Specs/PDF/2026-09"
+    assert source.release_dirs == ["Rel-20"]
+
+
+def test_process_series_downloads_direct_pdf_without_conversion(tmp_path):
+    connection = _ListingConnection({
+        "/Specs/archive/23_series": ["23.502"],
+        "/Specs/archive/23_series/23.502": ["23502-k30.zip", "23502-k40.zip"],
+        "/Specs/PDF/2026-09/Rel-19/23_series": ["23502-j90.pdf"],
+        "/Specs/PDF/2026-09/Rel-20/23_series": ["23502-k40.pdf"],
+    })
+    source = sd.PdfSource(
+        connection, "/Specs/PDF/2026-09", ["Rel-19", "Rel-20"]
+    )
+
+    failures = sd.process_series(
+        connection=connection,
+        series="23",
+        requested_documents=["502"],
+        major_versions=[],
+        latest_only=True,
+        download_path=tmp_path,
+        extract=False,
+        pdf=True,
+        purge=True,
+        force=False,
+        jobs=1,
+        pdf_source=source,
+    )
+
+    assert failures == 0
+    assert (tmp_path / "23502-k40.pdf").read_bytes() == b"pdf"
+    assert connection.downloads == [
+        "RETR /Specs/PDF/2026-09/Rel-20/23_series/23502-k40.pdf"
+    ]
+
+
+def test_process_series_falls_back_to_archive_when_pdf_is_older(
+    tmp_path, monkeypatch
+):
+    connection = _ListingConnection({
+        "/Specs/archive/23_series": ["23.502"],
+        "/Specs/archive/23_series/23.502": ["23502-k30.zip", "23502-k40.zip"],
+        "/Specs/PDF/2026-09/Rel-20/23_series": ["23502-k30.pdf"],
+    })
+    source = sd.PdfSource(connection, "/Specs/PDF/2026-09", ["Rel-20"])
+
+    def fake_process_archive(zip_path, *args, **kwargs):
+        return True
+
+    monkeypatch.setattr(sd, "process_archive", fake_process_archive)
+
+    failures = sd.process_series(
+        connection=connection,
+        series="23",
+        requested_documents=["502"],
+        major_versions=[],
+        latest_only=True,
+        download_path=tmp_path,
+        extract=False,
+        pdf=True,
+        purge=True,
+        force=False,
+        jobs=1,
+        pdf_source=source,
+    )
+
+    assert failures == 0
+    assert (tmp_path / "23502-k40.zip").read_bytes() == b"zip"
+    assert connection.downloads == [
+        "RETR /Specs/archive/23_series/23.502/23502-k40.zip"
+    ]
+
+
+def test_process_series_prefer_pdf_uses_older_pdf_snapshot(
+    tmp_path, monkeypatch
+):
+    connection = _ListingConnection({
+        "/Specs/archive/23_series": ["23.502"],
+        "/Specs/archive/23_series/23.502": ["23502-k30.zip", "23502-k40.zip"],
+        "/Specs/PDF/2026-09/Rel-20/23_series": ["23502-k30.pdf"],
+    })
+    source = sd.PdfSource(connection, "/Specs/PDF/2026-09", ["Rel-20"])
+
+    def fail_process_archive(*args, **kwargs):
+        raise AssertionError("archive conversion should not be used")
+
+    monkeypatch.setattr(sd, "process_archive", fail_process_archive)
+
+    failures = sd.process_series(
+        connection=connection,
+        series="23",
+        requested_documents=["502"],
+        major_versions=[],
+        latest_only=True,
+        download_path=tmp_path,
+        extract=False,
+        pdf=True,
+        purge=True,
+        force=False,
+        jobs=1,
+        pdf_source=source,
+        prefer_pdf=True,
+    )
+
+    assert failures == 0
+    assert (tmp_path / "23502-k30.pdf").read_bytes() == b"pdf"
+    assert connection.downloads == [
+        "RETR /Specs/PDF/2026-09/Rel-20/23_series/23502-k30.pdf"
+    ]
 
 
 class _FlakyFTP:

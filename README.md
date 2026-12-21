@@ -85,8 +85,11 @@ options:
   -o DOWNLOAD_PATH, --download-path DOWNLOAD_PATH
                         target path of download (default: directory of this
                         script)
-  --pdf                 extracts .doc/.docx files and tries to convert them to
-                        pdf
+  --pdf                 download direct PDFs when available, otherwise extract
+                        .doc/.docx from archives and convert them to pdf
+  --prefer-pdf          with --pdf, use the direct PDF snapshot even when the
+                        archive has a newer version (never downgrade by
+                        default)
   --latest              only latest (or latest per major version if -v is
                         given) document version is downloaded
   --purge               delete intermediate files: zip after extraction and
@@ -96,6 +99,9 @@ options:
   --retries N           attempts per FTP operation before giving up; failed
                         operations are retried with a growing delay (default:
                         5)
+  --conversion-timeout N
+                        seconds allowed for one LibreOffice conversion before
+                        it is aborted (default: 600)
   -j N, --jobs N        number of archives extracted/converted in parallel;
                         only affects --extract and --pdf (default: 4)
 ```
@@ -179,10 +185,30 @@ ZIP and source document so they can be retried.
 
 ## PDF conversion
 
-`--pdf` requires LibreOffice in `PATH`. The script runs it headlessly with a
-temporary user profile, then verifies that the expected PDF was created.
+When `--pdf` is used without `-e`, the downloader first checks 3GPP's direct
+PDF tree:
 
-`--pdf` extracts the source documents itself; adding `-e` is not necessary.
+```text
+/Specs/PDF/<YYYY-MM>/Rel-<NN>/<series>_series/<filename>.pdf
+# e.g. /Specs/PDF/2026-09/Rel-20/23_series/23502-k30.pdf
+```
+
+Direct PDFs are preferred over the ZIP + DOCX + LibreOffice path for the same
+version. By default the archive listing is still consulted so a newer archive
+version is not downgraded to an older PDF snapshot; only versions that are
+missing from the PDF tree (or newer in the archive) need conversion. Pass
+`--prefer-pdf` to use the newest PDF snapshot version even when the archive
+has a newer release (for example to avoid an expensive conversion for a huge
+document). If the PDF tree is unavailable, the downloader falls back to the
+archive as before.
+
+For archive fallbacks, `--pdf` requires LibreOffice in `PATH`. The script runs
+it headlessly with a temporary user profile, then verifies that the expected
+PDF was created.
+
+`--pdf` extracts the source documents itself; adding `-e` is not necessary, and
+combining `-e` with `--pdf` keeps the archive/extract path because source
+DOC/DOCX files were explicitly requested.
 
 Archives are extracted and converted in parallel (`--jobs`, default 4, capped
 by the CPU count). Downloads stay sequential to avoid opening extra FTP
@@ -194,7 +220,11 @@ parallel runs do not interfere. Raise `--jobs` on a fast machine; values above
 
 With `--purge`, the ZIP is deleted after successful extraction, and the source
 DOC/DOCX file is deleted after a successful PDF conversion. If a conversion
-fails, the ZIP and source file are kept so the work can be retried.
+fails (including an OOM kill or `--conversion-timeout`), the ZIP and source
+DOC/DOCX file are kept in the output directory so the DOCX can be downloaded
+directly from Spec Butler, and the failed files are listed again in the final
+error summary. Run the command with a memory limit or from a cgroup when
+converting large documents, so a runaway `soffice.bin` cannot exhaust the host.
 
 ## Troubleshooting
 

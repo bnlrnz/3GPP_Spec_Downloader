@@ -46,6 +46,23 @@ def delete_file(filename: pathlib.Path) -> None:
         pass
 
 
+def cleanup_partial_downloads(download_path: pathlib.Path) -> int:
+    """Remove ``*.part`` files left behind by an interrupted download run."""
+    removed = 0
+    for candidate in download_path.glob("*.part"):
+        try:
+            candidate.unlink()
+            removed += 1
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print(
+                f"Could not remove stale partial download {candidate}: {exc}",
+                file=sys.stderr,
+            )
+    return removed
+
+
 def parse_document(token: str) -> Tuple[str, str]:
     """Split a document identifier such as 33.117 into series and number."""
     series, separator, document = token.partition(".")
@@ -221,42 +238,59 @@ def convert_to_pdf(doc_path: pathlib.Path) -> bool:
         )
         return False
 
-    # A private profile avoids clashing with a running LibreOffice instance.
-    with tempfile.TemporaryDirectory(prefix="3gpp-soffice-") as profile:
-        result = subprocess.run(
-            [
-                "soffice",
-                "--headless",
-                "--norestore",
-                f"-env:UserInstallation={pathlib.Path(profile).resolve().as_uri()}",
-                "--convert-to",
-                "pdf:writer_pdf_Export",
-                "--outdir",
-                str(doc_path.parent),
-                str(doc_path),
-            ],
-            check=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-
-    if result.returncode != 0:
-        details = "\n".join(
-            (result.stderr or result.stdout or "").splitlines()[-20:]
-        ).strip()
-        if details:
-            print(details, file=sys.stderr)
-        print(
-            f"Failed to convert {doc_path.name} (soffice exit code {result.returncode})",
-            file=sys.stderr,
-        )
-        return False
-
     pdf_path = doc_path.with_suffix(".pdf")
-    if not pdf_path.exists():
+
+    # A private profile avoids clashing with a running LibreOffice instance.
+    # Convert into a temporary directory on the same filesystem and move the
+    # result into place only after soffice succeeds, so a killed conversion
+    # cannot leave a truncated PDF that output_exists() treats as complete.
+    try:
+        with tempfile.TemporaryDirectory(prefix="3gpp-soffice-") as profile, \
+                tempfile.TemporaryDirectory(
+                    prefix=".3gpp-convert-", dir=doc_path.parent
+                ) as output_dir:
+            result = subprocess.run(
+                [
+                    "soffice",
+                    "--headless",
+                    "--norestore",
+                    f"-env:UserInstallation={pathlib.Path(profile).resolve().as_uri()}",
+                    "--convert-to",
+                    "pdf:writer_pdf_Export",
+                    "--outdir",
+                    output_dir,
+                    str(doc_path),
+                ],
+                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+
+            if result.returncode != 0:
+                details = "\n".join(
+                    (result.stderr or result.stdout or "").splitlines()[-20:]
+                ).strip()
+                if details:
+                    print(details, file=sys.stderr)
+                print(
+                    f"Failed to convert {doc_path.name} "
+                    f"(soffice exit code {result.returncode})",
+                    file=sys.stderr,
+                )
+                return False
+
+            produced = pathlib.Path(output_dir) / f"{doc_path.stem}.pdf"
+            if not produced.exists():
+                print(
+                    f"soffice reported success but {produced.name} is missing",
+                    file=sys.stderr,
+                )
+                return False
+            os.replace(produced, pdf_path)
+    except OSError as exc:
         print(
-            f"soffice reported success but {pdf_path.name} is missing",
+            f"Failed to store converted PDF for {doc_path.name}: {exc}",
             file=sys.stderr,
         )
         return False
@@ -693,6 +727,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             file=sys.stderr,
         )
         return 1
+
+    cleanup_partial_downloads(download_path)
 
     failures = 0
     connection = FtpConnection(retries=args.retries)

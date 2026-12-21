@@ -1,6 +1,7 @@
 import ftplib
 import threading
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -318,6 +319,56 @@ def test_download_archive_removes_partial_file_on_failure(tmp_path):
 
     assert not destination.exists()
     assert not list(tmp_path.glob("*.part"))
+
+
+def test_cleanup_partial_downloads_removes_only_parts(tmp_path):
+    stale = tmp_path / "33117-k20.zip.1234.part"
+    stale.write_bytes(b"partial")
+    complete = tmp_path / "33117-k20.zip"
+    complete.write_bytes(b"complete")
+
+    assert sd.cleanup_partial_downloads(tmp_path) == 1
+    assert not stale.exists()
+    assert complete.read_bytes() == b"complete"
+
+
+def test_convert_to_pdf_writes_atomically(tmp_path, monkeypatch):
+    doc = tmp_path / "33117-k20.docx"
+    doc.write_bytes(b"doc")
+    monkeypatch.setattr(sd.shutil, "which", lambda name: "/usr/bin/soffice")
+    seen = {}
+
+    def fake_run(argv, **kwargs):
+        output_dir = Path(argv[argv.index("--outdir") + 1])
+        seen["output_dir"] = output_dir
+        assert output_dir != tmp_path
+        (output_dir / "33117-k20.pdf").write_bytes(b"pdf")
+        return sd.subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(sd.subprocess, "run", fake_run)
+
+    assert sd.convert_to_pdf(doc)
+    assert (tmp_path / "33117-k20.pdf").read_bytes() == b"pdf"
+    assert not seen["output_dir"].exists()
+
+
+def test_convert_to_pdf_failure_does_not_leave_partial_pdf(tmp_path, monkeypatch):
+    doc = tmp_path / "33117-k20.docx"
+    doc.write_bytes(b"doc")
+    final_pdf = tmp_path / "33117-k20.pdf"
+    final_pdf.write_bytes(b"previous")
+    monkeypatch.setattr(sd.shutil, "which", lambda name: "/usr/bin/soffice")
+
+    def fake_run(argv, **kwargs):
+        output_dir = Path(argv[argv.index("--outdir") + 1])
+        (output_dir / "33117-k20.pdf").write_bytes(b"truncated")
+        return sd.subprocess.CompletedProcess(argv, -9, stdout="", stderr="killed")
+
+    monkeypatch.setattr(sd.subprocess, "run", fake_run)
+
+    assert not sd.convert_to_pdf(doc)
+    assert final_pdf.read_bytes() == b"previous"
+    assert not list(tmp_path.glob(".3gpp-convert-*"))
 
 
 class _FlakyFTP:

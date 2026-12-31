@@ -273,9 +273,10 @@ def output_exists(
         return (path / f"{base_name}.pdf").exists()
 
     if extract:
-        pattern = f"{glob.escape(base_name)}.doc*"
+        pattern = f"{glob.escape(base_name)}.[dD][oO][cC]*"
         return any(
-            candidate.suffix.lower() in DOC_SUFFIXES for candidate in path.glob(pattern)
+            candidate.suffix.lower() in DOC_SUFFIXES and candidate.is_file()
+            for candidate in path.glob(pattern)
         )
 
     return (path / f"{base_name}.zip").exists()

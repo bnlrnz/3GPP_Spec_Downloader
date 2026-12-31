@@ -173,12 +173,20 @@ def test_output_exists_for_download_only(tmp_path):
     assert not sd.output_exists(base_name, tmp_path, extract=False, pdf=True)
 
 
-def test_output_exists_for_extraction(tmp_path):
+@pytest.mark.parametrize("suffix", [".docx", ".DOC", ".DocX"])
+def test_output_exists_for_extraction(tmp_path, suffix):
     base_name = "33117-k20"
-    (tmp_path / f"{base_name}.docx").touch()
+    (tmp_path / f"{base_name}{suffix}").touch()
 
     assert sd.output_exists(base_name, tmp_path, extract=True, pdf=False)
     assert not sd.output_exists(base_name, tmp_path, extract=False, pdf=False)
+
+
+def test_extraction_ignores_directories(tmp_path):
+    base_name = "33117-k20"
+    (tmp_path / f"{base_name}.docx").mkdir()
+
+    assert not sd.output_exists(base_name, tmp_path, extract=True, pdf=False)
 
 
 def test_output_exists_for_pdf(tmp_path):
